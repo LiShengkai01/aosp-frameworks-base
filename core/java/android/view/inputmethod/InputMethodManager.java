@@ -68,6 +68,9 @@ import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.inputmethodservice.InputMethodService;
 import android.os.Binder;
+import android.view.accessibility.AccessibilityNodeProvider;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.os.SystemClock;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -2052,6 +2055,89 @@ public final class InputMethodManager {
         }
     }
 
+    private static volatile long sCheckpointEditorDeadline;
+    private long mCheckpointServedEditor = AccessibilityNodeInfo.UNDEFINED_NODE_ID;
+
+    /** Enable input-connection provenance briefly in a process actively taking checkpoints. @hide */
+    public static void noteCheckpointEditorObservation() {
+        sCheckpointEditorDeadline = SystemClock.uptimeMillis() + 60_000L;
+    }
+
+    private static long checkpointFocusedEditor(View view) {
+        final long deadline = sCheckpointEditorDeadline;
+        if (deadline == 0 || SystemClock.uptimeMillis() >= deadline || !view.isFocused()) {
+            return AccessibilityNodeInfo.UNDEFINED_NODE_ID;
+        }
+        AccessibilityNodeProvider provider = view.getAccessibilityNodeProvider();
+        if (provider == null) return AccessibilityNodeInfo.UNDEFINED_NODE_ID;
+        AccessibilityNodeInfo node = null;
+        try {
+            node = provider.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (node != null && node.isFocused() && node.isEditable() && !node.isPassword()
+                    && node.getWindowId() == view.getAccessibilityWindowId()
+                    && TextUtils.equals(node.getPackageName(), view.getContext().getPackageName())) {
+                long id = node.getSourceNodeId();
+                if (AccessibilityNodeInfo.getAccessibilityViewId(id) == view.getAccessibilityViewId()
+                        && AccessibilityNodeInfo.getVirtualDescendantId(id) != AccessibilityNodeProvider.HOST_VIEW_ID) {
+                    return id;
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            // Optional evidence from the provider must never interrupt an ordinary input connection.
+        } finally {
+            if (node != null) node.recycle();
+        }
+        return AccessibilityNodeInfo.UNDEFINED_NODE_ID;
+    }
+
+    /** Whether the served editor can publish a plain, non-sensitive text value. @hide */
+    public boolean hasCheckpointPublicTextConnection(@NonNull View view) {
+        synchronized (mH) {
+            if (mCurrentEditorInfo == null || !mActive || !mCurRootViewWindowFocused || mServedConnecting
+                    || mCurRootView != view.getViewRootImpl() || getServedViewLocked() != view || mNextServedView != view
+                    || mServedInputConnection == null || !mServedInputConnection.isAssociatedWith(view)
+                    || mServedInputConnection.getInputConnection() == null || !isImeSessionAvailableLocked()
+                    || !view.getContext().getPackageName().equals(mCurrentEditorInfo.packageName)) return false;
+            return hasCheckpointPublicTextType(mCurrentEditorInfo);
+        }
+    }
+
+    private static boolean isCheckpointDefaultSearchAction(EditorInfo info) {
+        return (info.imeOptions & EditorInfo.IME_MASK_ACTION) == EditorInfo.IME_ACTION_SEARCH
+                && (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0
+                && info.actionId == 0 && info.actionLabel == null;
+    }
+
+    private static boolean hasCheckpointPublicTextType(EditorInfo info) {
+        final int type = info.inputType;
+        final int variation = type & android.text.InputType.TYPE_MASK_VARIATION;
+        if ((type & android.text.InputType.TYPE_MASK_CLASS) != android.text.InputType.TYPE_CLASS_TEXT
+                || (variation != android.text.InputType.TYPE_TEXT_VARIATION_NORMAL
+                    && variation != android.text.InputType.TYPE_TEXT_VARIATION_FILTER)
+                || (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0) {
+            return false;
+        }
+        if ((type & android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) == 0) return true;
+        // The toolkit checks the published value and selection before exposing this field.
+        return (type & android.text.InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) == 0
+                && isCheckpointDefaultSearchAction(info);
+    }
+
+    /** Reads the current IME caret for the served View without advancing focus or invoking the app. @hide */
+    public boolean hasCheckpointEmptyCaret(@NonNull View view, long virtualSource) {
+        synchronized (mH) {
+            return virtualSource != AccessibilityNodeInfo.UNDEFINED_NODE_ID
+                    && mCheckpointServedEditor == virtualSource
+                    && mActive && mCurRootViewWindowFocused && !mServedConnecting
+                    && mCurRootView == view.getViewRootImpl()
+                    && getServedViewLocked() == view && mNextServedView == view
+                    && mServedInputConnection != null && mServedInputConnection.isAssociatedWith(view)
+                    && mServedInputConnection.getInputConnection() != null && mCurrentEditorInfo != null
+                    && view.getContext().getPackageName().equals(mCurrentEditorInfo.packageName)
+                    && mCursorSelStart == 0 && mCursorSelEnd == 0;
+        }
+    }
+
     /**
      * Return {@code true} if the given view is the currently active view for the input method.
      */
@@ -3386,9 +3472,13 @@ public final class InputMethodManager {
         // Okay we are now ready to call into the served view and have it
         // do its stuff.
         // Life is good: let's hook everything up!
+        final long initialCheckpointEditor = checkpointFocusedEditor(view);
         final Pair<InputConnection, EditorInfo> connectionPair = createInputConnection(view);
         final InputConnection ic = connectionPair.first;
         final EditorInfo editorInfo = connectionPair.second;
+        final long checkpointEditor = ic != null && initialCheckpointEditor != AccessibilityNodeInfo.UNDEFINED_NODE_ID
+                && checkpointFocusedEditor(view) == initialCheckpointEditor
+                ? initialCheckpointEditor : AccessibilityNodeInfo.UNDEFINED_NODE_ID;
         final Handler icHandler;
         InputBindResult res = null;
         final boolean hasServedView;
@@ -3459,6 +3549,7 @@ public final class InputMethodManager {
                 mServedInputConnectionHandler = null;
             }
             mServedInputConnection = servedInputConnection;
+            mCheckpointServedEditor = checkpointEditor;
 
             imeRequestedVisible = hasViewImeRequestedVisible(servedView);
 

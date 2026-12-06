@@ -161,6 +161,27 @@ public class ClientLifecycleManagerTests extends SystemServiceTestsBase {
     }
 
     @Test
+    public void testDispatchPendingTransactionWithResult_failedDelivery() {
+        mLifecycleManager.mPendingTransactions.put(mClientBinder, mTransaction);
+        doReturn(false).when(mLifecycleManager).scheduleTransaction(mTransaction);
+
+        assertFalse(mLifecycleManager.dispatchPendingTransactionWithResult(mClient));
+        assertTrue(mLifecycleManager.mPendingTransactions.isEmpty());
+        verify(mLifecycleManager).scheduleTransaction(mTransaction);
+    }
+
+    @Test
+    public void testDispatchPendingTransactionWithResult_successOrEmpty() {
+        mLifecycleManager.mPendingTransactions.put(mClientBinder, mTransaction);
+        doReturn(true).when(mLifecycleManager).scheduleTransaction(mTransaction);
+
+        assertTrue(mLifecycleManager.dispatchPendingTransactionWithResult(mClient));
+        assertTrue(mLifecycleManager.mPendingTransactions.isEmpty());
+        assertTrue(mLifecycleManager.dispatchPendingTransactionWithResult(mClient));
+        verify(mLifecycleManager).scheduleTransaction(mTransaction);
+    }
+
+    @Test
     public void testDispatchPendingTransactions() throws RemoteException {
         mLifecycleManager.mPendingTransactions.put(mClientBinder, mTransaction);
 

@@ -1882,6 +1882,30 @@ public class ActivityRecordTests extends WindowTestsBase {
     }
 
     @Test
+    public void testCheckpointDestroy_reportsFailedClientDelivery() {
+        final ActivityRecord activity = createActivityWithTask();
+        activity.finishing = false;
+        doReturn(false).when(mClientLifecycleManager).scheduleTransactionItem(
+                any(), isA(DestroyActivityItem.class));
+
+        assertFalse(activity.destroyImmediatelyForCheckpoint("checkpoint_test"));
+        assertEquals(DESTROYED, activity.getState());
+        assertNull(activity.app);
+    }
+
+    @Test
+    public void testCheckpointDestroy_reportsSuccessfulClientDelivery() {
+        final ActivityRecord activity = createActivityWithTask();
+        activity.finishing = false;
+        doReturn(true).when(mClientLifecycleManager).scheduleTransactionItem(
+                any(), isA(DestroyActivityItem.class));
+
+        assertTrue(activity.destroyImmediatelyForCheckpoint("checkpoint_test"));
+        assertEquals(DESTROYED, activity.getState());
+        assertNull(activity.app);
+    }
+
+    @Test
     public void testRemoveImmediately() {
         final Consumer<Consumer<ActivityRecord>> test = setup -> {
             final ActivityRecord activity = createActivityWithTask();

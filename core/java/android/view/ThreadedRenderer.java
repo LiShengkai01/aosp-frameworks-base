@@ -661,6 +661,7 @@ public final class ThreadedRenderer extends HardwareRenderer {
 
     /** @hide */
     public static void handleDumpGfxInfo(FileDescriptor fd, String[] args) {
+        if (CheckpointViewProjection.dumpIfRequested(args, fd)) return;
         dumpGlobalProfileInfo(fd, dumpArgsToFlags(args));
         WindowManagerGlobal.getInstance().dumpGfxInfo(fd, args);
     }

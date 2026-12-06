@@ -4300,7 +4300,7 @@ final class ActivityRecord extends WindowToken {
             // If the process crashed during a resize, always try to relaunch it, unless it has
             // failed more than twice. Skip activities that's already finishing cleanly by itself.
             remove = false;
-        } else if ((!mHaveState && !stateNotNeeded
+        } else if ((!mHaveState && !stateNotNeeded && !hasCheckpointState()
                 && !isState(State.RESTARTING_PROCESS)) || finishing) {
             // Don't currently have state for the activity, or it is finishing -- always remove it.
             remove = true;
@@ -6169,11 +6169,7 @@ final class ActivityRecord extends WindowToken {
             return;
         }
         r.setCustomizeSplashScreenExitAnimation(handleSplashScreenExit);
-        if (r.hasCheckpointState()) {
-            r.setSavedState(r.getLatestCheckpointState());
-        } else {
-            r.setSavedState(null /* savedState */);
-        }
+        r.setSavedState(null /* savedState */);
 
         r.mDisplayContent.handleActivitySizeCompatModeIfNeeded(r);
         r.mDisplayContent.mUnknownAppVisibilityController.notifyAppResumedFinished(r);
@@ -9753,10 +9749,12 @@ final class ActivityRecord extends WindowToken {
     void setCheckpointBaseline(Bundle state, Intent runtimeIntent) {
         mCheckpointPayload = new CheckpointPayload(state,
                 runtimeIntent != null ? runtimeIntent : intent, ++mCheckpointPayloadVersion);
-        // A later capture replaces any older restore-only launch override as a unit.
-        mCheckpointLaunchPayload = null;
-        mCheckpointRestoreContext = null;
-        setSavedState(mCheckpointPayload.state);
+        // A detached lower record may still owe its explicit restore on the next launch.
+        // Publishing another step must leave that one-shot delivery intact.
+        if (attachedToProcess()) {
+            mCheckpointLaunchPayload = null;
+            mCheckpointRestoreContext = null;
+        }
     }
     boolean hasCheckpointState() { return mCheckpointPayload != null; }
     long getCheckpointPayloadVersion() { return mCheckpointPayloadVersion; }
@@ -9777,12 +9775,9 @@ final class ActivityRecord extends WindowToken {
                 mCheckpointPayload.version);
     }
     CheckpointPayload getCheckpointLaunchPayload() {
-        return mCheckpointLaunchPayload != null ? mCheckpointLaunchPayload : mCheckpointPayload;
+        return mCheckpointLaunchPayload;
     }
     void clearCheckpointLaunchIntent() { mCheckpointLaunchPayload = null; }
-    Bundle getLatestCheckpointState() {
-        return mCheckpointPayload != null ? mCheckpointPayload.state : null;
-    }
 
     // --- End Agent Checkpoint ---
 
@@ -9826,7 +9821,8 @@ final class ActivityRecord extends WindowToken {
         mCheckpointRestoreContext.putBoolean("hidden_restore", hiddenCheckpoint);
         final ActivityRelaunchItem item = new ActivityRelaunchItem(token, null, null, 0,
                 new MergedConfiguration(getProcessGlobalConfiguration(), getMergedOverrideConfiguration()),
-                !hiddenCheckpoint, mCheckpointLaunchPayload.state, getActivityWindowInfo(),
+                expected != android.app.servertransaction.ActivityLifecycleItem.ON_STOP,
+                mCheckpointLaunchPayload.state, getActivityWindowInfo(),
                 mCheckpointLaunchPayload.intent).setCheckpointContext(mCheckpointRestoreContext);
         transaction.addTransactionItem(item);
         // CREATE -> STOP would otherwise pass through RESUME and PAUSE.

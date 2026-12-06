@@ -2774,23 +2774,25 @@ class ActivityStarter {
 
         mLaunchMode = r.launchMode;
 
-        // Agent Display: force MULTIPLE_TASK on agent displays to ensure a new task
-        // is created instead of reusing existing one (via taskAffinity or singleTask).
+        // Only the explicitly targeted root launch creates a new isolated task.
+        // A launch bound to an existing task keeps its normal saved ActivityRecord.
         final int preferredDisplayId = mPreferredTaskDisplayArea != null
-                ? mPreferredTaskDisplayArea.getDisplayId() : -1;
-        final boolean isAgent = mService.isAgentDisplay(preferredDisplayId);
-        Slog.i("AgentDisplay", "setInitialState: activity=" + r.shortComponentName
-                + " displayId=" + preferredDisplayId + " isAgent=" + isAgent
-                + " origLaunchMode=" + r.launchMode);
-        if (isAgent) {
+                ? mPreferredTaskDisplayArea.getDisplayId() : INVALID_DISPLAY;
+        final boolean newAgentRoot = mSourceRecord == null && mInTask == null && options != null
+                && options.getLaunchTaskId() == INVALID_TASK_ID
+                && options.getLaunchDisplayId() == preferredDisplayId
+                && mService.isAgentDisplay(preferredDisplayId);
+        if (newAgentRoot) {
             mLaunchMode = LAUNCH_MULTIPLE;
-            mLaunchFlags |= FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_MULTIPLE_TASK;
-            Slog.i("AgentDisplay", "Overriding to LAUNCH_MULTIPLE + MULTIPLE_TASK");
         }
-
         mLaunchFlags = adjustLaunchFlagsToDocumentMode(
                 r, LAUNCH_SINGLE_INSTANCE == mLaunchMode,
                 LAUNCH_SINGLE_TASK == mLaunchMode, mIntent.getFlags());
+        if (newAgentRoot) {
+            mLaunchFlags |= FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_MULTIPLE_TASK;
+            Slog.i("AgentDisplay", "Overriding to LAUNCH_MULTIPLE on registered display "
+                    + preferredDisplayId);
+        }
         mLaunchTaskBehind = r.mLaunchTaskBehind
                 && !isLaunchModeOneOf(LAUNCH_SINGLE_TASK, LAUNCH_SINGLE_INSTANCE)
                 && (mLaunchFlags & FLAG_ACTIVITY_NEW_DOCUMENT) != 0;
@@ -3076,12 +3078,6 @@ class ActivityStarter {
         // an explicit task to launch in to, and we can find a task that was started with this
         // same component, then instead of launching bring that one to the front.
         putIntoExistingTask &= mInTask == null && mStartActivity.resultTo == null;
-        // Agent Display exemption: allow new singleTask instance on agent displays.
-        if (putIntoExistingTask && mOptions != null
-                && mOptions.getLaunchDisplayId() != INVALID_DISPLAY
-                && mService.isAgentDisplay(mOptions.getLaunchDisplayId())) {
-            return null;
-        }
         ActivityRecord intentActivity = null;
         if (putIntoExistingTask) {
             if (LAUNCH_SINGLE_INSTANCE == mLaunchMode) {

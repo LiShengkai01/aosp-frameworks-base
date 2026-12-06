@@ -394,7 +394,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
     final ArrayList<ActivityRecord> mStartingProcessActivities = new ArrayList<>();
 
     /** Display IDs registered as Agent displays, exempt from singleTask reuse. */
-    final ArraySet<Integer> mAgentDisplayIds = new ArraySet<>();
+    final ArraySet<DisplayContent> mAgentDisplays = new ArraySet<>();
 
     /* Global service lock used by the package the owns this service. */
     final WindowManagerGlobalLock mGlobalLock = new WindowManagerGlobalLock();
@@ -7701,27 +7701,40 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
         return sIsPip2ExperimentEnabled;
     }
 
-    /** @hide */
-    public void registerAgentDisplay(int displayId) {
+    private DisplayContent ownedAgentDisplay(int displayId, int callerUid) {
+        if (displayId <= DEFAULT_DISPLAY) {
+            throw new IllegalArgumentException("A secondary virtual display is required");
+        }
+        final DisplayContent dc = mRootWindowContainer.getDisplayContentOrCreate(displayId);
+        if (dc == null || dc.getDisplayInfo().type != Display.TYPE_VIRTUAL) {
+            throw new IllegalArgumentException("A live virtual display is required");
+        }
+        if (callerUid == android.os.Process.SHELL_UID
+                && dc.getDisplayInfo().ownerUid != callerUid) {
+            throw new SecurityException("The shell must own its agent display");
+        }
+        return dc;
+    }
+
+    private void setAgentDisplayRegistered(int displayId, boolean registered) {
+        CheckpointController.enforceCaller();
+        final int uid = Binder.getCallingUid();
         synchronized (mGlobalLock) {
-            mAgentDisplayIds.add(displayId);
+            final DisplayContent display = ownedAgentDisplay(displayId, uid);
+            if (registered) {
+                mAgentDisplays.add(display);
+            } else {
+                mAgentDisplays.remove(display);
+            }
         }
     }
 
-    /** @hide */
-    public void unregisterAgentDisplay(int displayId) {
-        synchronized (mGlobalLock) {
-            mAgentDisplayIds.remove(displayId);
-        }
-    }
-
-    /** @hide */
     boolean isAgentDisplay(int displayId) {
-        return displayId != 0; // TEMP: all non-primary displays are agent displays
+        synchronized (mGlobalLock) {
+            final DisplayContent display = mRootWindowContainer.getDisplayContent(displayId);
+            return display != null && mAgentDisplays.contains(display);
+        }
     }
-
-
-
 
     private CheckpointController mCheckpointController;
     CheckpointController checkpointController() {
@@ -7736,10 +7749,17 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
         final int uid = Binder.getCallingUid();
         if (request == null) throw new IllegalArgumentException("Checkpoint request required");
         final Bundle copy = new Bundle(request);
+        final String command = copy.getString("command");
+        if ("register_agent_display".equals(command) || "unregister_agent_display".equals(command)) {
+            final boolean register = "register_agent_display".equals(command);
+            setAgentDisplayRegistered(copy.getInt("display_id", INVALID_DISPLAY), register);
+            return register ? "{\"status\":\"REGISTERED\"}" : "{\"status\":\"UNREGISTERED\"}";
+        }
         final CheckpointController controller;
         synchronized (mGlobalLock) { controller = checkpointController(); }
         final long identity = Binder.clearCallingIdentity();
         try {
+            if ("double_tap".equals(copy.getString("command"))) return controller.doubleTap(copy, uid);
             if ("inspect".equals(copy.getString("command"))) return controller.inspect(copy, uid);
             if ("await".equals(copy.getString("command"))) return controller.awaitCompletion(copy, uid, entryNs);
             synchronized (mGlobalLock) { return controller.command(copy, uid, entryNs); }

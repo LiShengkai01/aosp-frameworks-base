@@ -393,6 +393,8 @@ public final class AccessibilityInteractionController {
             if (requestedView != null && isShown(requestedView)) {
                 requestedNode = populateAccessibilityNodeInfoForView(
                         requestedView, arguments, virtualDescendantId);
+                CheckpointDoubleTapGuard.attach(requestedView, requestedNode, virtualDescendantId, arguments);
+                attachCheckpointEmptyCaret(requestedView, requestedNode, virtualDescendantId, arguments);
                 mPrefetcher.mInterruptPrefetch = interruptPrefetch;
                 mPrefetcher.mFetchFlags = flags & AccessibilityNodeInfo.FLAG_PREFETCH_MASK;
 
@@ -506,6 +508,55 @@ public final class AccessibilityInteractionController {
             return null;
         }
         return result;
+    }
+
+    // Only explicit checkpoint node reads request this witness. Ordinary accessibility
+    // nodes keep the platform's normal selection semantics for empty text.
+    private static final String CHECKPOINT_EMPTY_CARET = "android.view.checkpoint.EMPTY_CARET";
+
+    private static void attachCheckpointEmptyCaret(View view, AccessibilityNodeInfo node,
+            int virtualId, Bundle args) {
+        if (args == null || !args.getBoolean(CHECKPOINT_EMPTY_CARET) || node == null) return;
+        if (node.hasExtras()) node.getExtras().remove(CHECKPOINT_EMPTY_CARET);
+        if (!view.hasWindowFocus()
+                || !view.isFocused() || !node.isFocused() || !node.isEditable() || node.isPassword()
+                || !TextUtils.equals(view.getContext().getPackageName(), node.getPackageName())
+                || node.getWindowId() != view.getAccessibilityWindowId()
+                || AccessibilityNodeInfo.getAccessibilityViewId(node.getSourceNodeId())
+                        != view.getAccessibilityViewId()
+                || (!TextUtils.isEmpty(node.getText()) && !node.isShowingHintText())) return;
+        if (virtualId != AccessibilityNodeProvider.HOST_VIEW_ID) {
+            AccessibilityNodeProvider provider = view.getAccessibilityNodeProvider();
+            if (provider == null) return;
+            // A served native host can contain several independently focused virtual editors.
+            // Require the provider to identify this exact editor, as well as the IME host.
+            AccessibilityNodeInfo focus = null;
+            try {
+                focus = provider.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                if (focus == null) return;
+                if (focus.getSourceNodeId() != node.getSourceNodeId() || !focus.isFocused()
+                        || !focus.isEditable() || focus.isPassword()
+                        || !TextUtils.equals(focus.getClassName(), node.getClassName())) return;
+                android.view.inputmethod.InputMethodManager imm =
+                        view.getContext().getSystemService(android.view.inputmethod.InputMethodManager.class);
+                if (imm != null && imm.hasCheckpointEmptyCaret(view, node.getSourceNodeId())) {
+                    node.getExtras().putBoolean(CHECKPOINT_EMPTY_CARET, true);
+                }
+            } catch (RuntimeException unavailable) {
+                // Optional provider evidence must not fail an ordinary public observation.
+            } finally {
+                if (focus != null) focus.recycle();
+            }
+            return;
+        }
+        if (!(view instanceof android.widget.TextView editor)
+                || view.getAccessibilityNodeProvider() != null) return;
+        CharSequence text = editor.getText();
+        if (text instanceof android.text.Spannable && text.length() == 0
+                && android.text.Selection.getSelectionStart(text) == 0
+                && android.text.Selection.getSelectionEnd(text) == 0) {
+            node.getExtras().putBoolean(CHECKPOINT_EMPTY_CARET, true);
+        }
     }
 
     private AccessibilityNodeInfo populateAccessibilityNodeInfoForView(

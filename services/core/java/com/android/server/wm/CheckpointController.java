@@ -58,12 +58,26 @@ final class CheckpointController {
     }
 
     // Copy without unpacking application Parcelable extras in system_server.
+    // A checkpoint cannot renew a temporary grant or retain an external descriptor.
+    // This predicate runs before any callback payload is retained or copied.
+    private static boolean canRetainIntent(Intent intent) {
+        for (Intent current = intent; current != null; current = current.getSelector()) {
+            if (current.hasFileDescriptors() || current.getClipData() != null
+                    || (current.getFlags() & Intent.IMMUTABLE_FLAGS) != 0) return false;
+        }
+        return true;
+    }
+
     static Intent copyIntent(Intent intent) {
         android.os.Parcel parcel = android.os.Parcel.obtain();
         try {
             intent.writeToParcel(parcel, 0);
             parcel.setDataPosition(0);
-            return Intent.CREATOR.createFromParcel(parcel);
+            final Intent copy = Intent.CREATOR.createFromParcel(parcel);
+            for (Intent route = copy; route != null; route = route.getSelector()) {
+                route.removeFlags(Intent.IMMUTABLE_FLAGS);
+            }
+            return copy;
         } finally {
             parcel.recycle();
         }
@@ -112,6 +126,7 @@ final class CheckpointController {
         final long started = now();
         long completed;
         String status, error;
+        String gestureResult;
         Snapshot snapshot;
         final ArrayList<Entry> entries = new ArrayList<>();
         long bytes = -1;
@@ -171,6 +186,11 @@ final class CheckpointController {
         final ArrayList<ActivityRecord> acts = records(s.task);
         if (acts.isEmpty() || acts.size() > 32) fail("UNSUPPORTED_TOPOLOGY");
         for (ActivityRecord r : acts) {
+            if (r.app != null && service.mRootWindowContainer.getActivity(other ->
+                    !other.finishing && other.app == r.app && other.getTask() != null
+                            && other.getDisplayId() != s.task.getDisplayId()) != null) {
+                fail("SHARED_PROCESS_ON_ANOTHER_DISPLAY");
+            }
             if (!s.packageName.equals(r.packageName) || r.isEmbedded()) {
                 fail("UNSUPPORTED_TOPOLOGY");
             }
@@ -379,6 +399,170 @@ final class CheckpointController {
         return json("status", "CLOSED", "drain_known", drainKnown);
     }
 
+    /** Executes one bound double tap. No WM lock is held across input delivery or an app call. */
+    String doubleTap(Bundle q, int caller) {
+        String id = text(q, "op_id");
+        String binding = textGestureBinding(q);
+        String scope = binding + "|" + q.getInt("window_id") + "|" + q.getLong("node_id")
+                + "|" + text(q, "target_signature");
+        final Session s;
+        final Op op;
+        final ActivityRecord focus;
+        final int uid;
+        synchronized (service.mGlobalLock) {
+            s = require(q, caller);
+            if (q.getInt("protocol_version") != PROTOCOL_VERSION) fail("PROTOCOL_MISMATCH");
+            Op previous = s.ops.get(id);
+            if (previous != null) {
+                if (!"DOUBLE_TAP".equals(previous.kind) || !scope.equals(previous.args))
+                    return json("status", "NOT_DISPATCHED", "reason", "OP_ID_CONFLICT",
+                            "op_id", id, "gesture_submissions", 0).toString();
+                if (previous.gestureResult == null)
+                    return json("status", "DISPATCH_UNKNOWN", "reason", "GESTURE_IN_FLIGHT",
+                            "op_id", id, "gesture_submissions", 0).toString();
+                try {
+                    return new JSONObject(previous.gestureResult).put("deduplicated", true)
+                            .put("gesture_submissions", 0).toString();
+                } catch (JSONException impossible) { throw new AssertionError(impossible); }
+            }
+            supported(s);
+            focus = s.task.getTopNonFinishingActivity();
+            if (focus == null || focus.app == null || !gestureBinding(s).equals(binding))
+                return json("status", "NOT_DISPATCHED", "reason", "STALE_INPUT_BINDING").toString();
+            for (int i = 0; i < s.ops.size(); i++)
+                if (s.ops.valueAt(i).pending())
+                    return json("status", "NOT_DISPATCHED", "reason", "OP_IN_FLIGHT").toString();
+            if (s.ops.size() >= MAX_OPERATIONS) fail("OP_LIMIT");
+            uid = focus.getUid();
+            op = new Op(id, "DOUBLE_TAP", scope, "DISPATCHED");
+            s.ops.put(id, op);
+        }
+        JSONObject result = json("op_id", id, "gesture_submissions", 1, "completed_taps", 0);
+        boolean attempted = false, pressed = false;
+        long down = 0;
+        int x = 0, y = 0;
+        try {
+            android.os.RemoteCallback guard = q.getParcelable("guard", android.os.RemoteCallback.class);
+            if (guard == null) fail("GUARD_MISSING");
+            android.view.accessibility.IAccessibilityManager am =
+                    android.view.accessibility.IAccessibilityManager.Stub.asInterface(
+                            android.os.ServiceManager.getService(android.content.Context.ACCESSIBILITY_SERVICE));
+            IBinder token = am.getWindowToken(q.getInt("window_id", -1), focus.mUserId);
+            if (token == null) fail("STALE_INPUT_WINDOW");
+            long deadline = Math.min(q.getLong("deadline"), SystemClock.uptimeMillis() + 1500);
+            long firstDown = 0, firstUp = 0;
+            int firstX = 0, firstY = 0;
+            int slop = android.view.ViewConfiguration.get(service.mContext).getScaledDoubleTapSlop();
+            for (int phase = 1; phase <= 2; phase++) {
+                if (phase == 2) {
+                    long wait = firstUp + android.view.ViewConfiguration.getDoubleTapMinTime() + 2
+                            - SystemClock.uptimeMillis();
+                    if (wait > 0 && SystemClock.uptimeMillis() + wait < deadline) SystemClock.sleep(wait);
+                    else if (wait > 0) fail("SECOND_TAP_TIMEOUT");
+                }
+                Bundle point = gesturePoint(guard, phase, uid, deadline);
+                if (point == null || !point.containsKey("x") || !point.containsKey("y"))
+                    fail(phase == 1 ? "GESTURE_TARGET_UNAVAILABLE" : "SECOND_TAP_TARGET_CHANGED");
+                x = point.getInt("x"); y = point.getInt("y");
+                if (phase == 1) {
+                    if (x != q.getInt("x") || y != q.getInt("y")) fail("TOUCH_TARGET_NOT_READY");
+                    firstX = x; firstY = y;
+                } else {
+                    long dx = (long) x - firstX, dy = (long) y - firstY;
+                    if (dx * dx + dy * dy >= (long) slop * slop) fail("SECOND_TAP_TARGET_CHANGED");
+                }
+                synchronized (service.mGlobalLock) {
+                    if (require(q, caller) != s || s.task.getTopNonFinishingActivity() != focus
+                            || !gestureBinding(s).equals(binding)) fail("STALE_INPUT_BINDING");
+                    DisplayContent display = s.task.getDisplayContent();
+                    WindowState win = display != null ? display.mCurrentFocus : null;
+                    if (win == null || win.mActivityRecord != focus || win.mClient.asBinder() != token
+                            || win.getOwningUid() != uid
+                            || display.getTouchableWinAtPointLocked(x, y) != win) fail("STALE_INPUT_WINDOW");
+                }
+                down = SystemClock.uptimeMillis();
+                if (down + 20 >= deadline) fail(phase == 1 ? "GESTURE_DEADLINE" : "SECOND_TAP_TIMEOUT");
+                if (phase == 1) {
+                    firstDown = down;
+                    deadline = Math.min(deadline, firstDown + android.view.ViewConfiguration.getDoubleTapTimeout() - 8);
+                }
+                attempted = true; pressed = true;
+                result.put(phase == 1 ? "first_down_ns" : "second_down_ns", now());
+                if (!gestureEvent(uid, down, android.view.MotionEvent.ACTION_DOWN, x, y)) fail("DOWN_UNCONFIRMED");
+                long hold = down + 20 - SystemClock.uptimeMillis();
+                if (hold > 0) SystemClock.sleep(hold);
+                long up = SystemClock.uptimeMillis();
+                result.put(phase == 1 ? "first_up_ns" : "second_up_ns", now());
+                if (!gestureEvent(uid, down, android.view.MotionEvent.ACTION_UP, x, y)) fail("UP_UNCONFIRMED");
+                pressed = false;
+                if (phase == 1) firstUp = up;
+                result.put("completed_taps", phase);
+            }
+            result.put("status", "APPLIED");
+        } catch (Exception error) {
+            if (pressed) {
+                try { gestureEvent(uid, down, android.view.MotionEvent.ACTION_CANCEL, x, y); }
+                catch (RuntimeException ignored) { }
+            }
+            try {
+                result.put("status", attempted ? "DISPATCH_UNKNOWN" : "NOT_DISPATCHED");
+                result.put("reason", String.valueOf(error.getMessage()));
+            } catch (JSONException impossible) { throw new AssertionError(impossible); }
+        } finally {
+            synchronized (service.mGlobalLock) {
+                op.gestureResult = result.toString();
+                op.status = result.optString("status", "DISPATCH_UNKNOWN");
+                op.completed = now(); op.drainKnown = true; op.completion.countDown();
+            }
+        }
+        return op.gestureResult;
+    }
+
+    private static String textGestureBinding(Bundle q) {
+        String value = q.getString("binding");
+        if (value == null || value.isEmpty() || value.length() > 16384) fail("INVALID_BINDING");
+        return value;
+    }
+
+    private static String gestureBinding(Session s) {
+        JSONArray values = new JSONArray();
+        values.put(String.valueOf(s.task.mTaskId)).put(String.valueOf(System.identityHashCode(s.task)));
+        for (ActivityRecord r : records(s.task)) {
+            values.put(new JSONArray().put(System.identityHashCode(r)).put(r.mCheckpointGeneration)
+                    .put(r.app != null ? r.app.getPid() : 0).put(r.mActivityComponent.flattenToString()));
+        }
+        return values.toString();
+    }
+
+    private static Bundle gesturePoint(android.os.RemoteCallback guard, int phase, int uid, long deadline)
+            throws InterruptedException {
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Bundle> point = new java.util.concurrent.atomic.AtomicReference<>();
+        Bundle request = new Bundle();
+        request.putInt("phase", phase);
+        request.putParcelable("reply", new android.os.RemoteCallback(value -> {
+            if (Binder.getCallingUid() == uid && value != null && point.compareAndSet(null, value))
+                latch.countDown();
+        }));
+        long remaining = deadline - SystemClock.uptimeMillis();
+        if (remaining <= 0) return null;
+        guard.sendResult(request);
+        remaining = deadline - SystemClock.uptimeMillis();
+        return remaining > 0 && latch.await(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
+                ? point.get() : null;
+    }
+
+    private static boolean gestureEvent(int uid, long down, int action, int x, int y) {
+        android.view.MotionEvent event = android.view.MotionEvent.obtain(down, SystemClock.uptimeMillis(),
+                action, x, y, 0);
+        try {
+            event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+            event.setDisplayId(android.view.Display.DEFAULT_DISPLAY);
+            return android.hardware.input.InputManagerGlobal.getInstance().injectInputEvent(event,
+                    android.hardware.input.InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH, uid);
+        } finally { event.recycle(); }
+    }
+
     private JSONObject sessionInfo(Session s) {
         final JSONArray bindings = new JSONArray();
         for (ActivityRecord r : records(s.task)) {
@@ -485,6 +669,7 @@ final class CheckpointController {
         }
         final Op op = new Op(id, "CAPTURE", scope, "COLLECTING");
         for (ActivityRecord r : acts) {
+            if (!canRetainIntent(r.intent)) fail("UNSUPPORTED_CHECKPOINT_INTENT");
             final Entry e = new Entry(r); e.fresh = r.attachedToProcess();
             if (!e.fresh) {
                 // A TOP_FRESH restore may leave an unstarted lower record with
@@ -493,9 +678,13 @@ final class CheckpointController {
                 // completion point; an interruption before it is retryable.
                 final ActivityRecord.CheckpointPayload payload = r.getCheckpointLaunchPayload();
                 final Bundle saved = payload != null ? payload.state : r.getSavedState();
+                final Intent launch = payload != null ? payload.intent : r.intent;
+                if ((saved != null && saved.hasFileDescriptors()) || !canRetainIntent(launch)) {
+                    fail("UNSUPPORTED_CHECKPOINT_PAYLOAD");
+                }
                 e.state = saved != null ? new Bundle(saved) : null;
                 e.stateNull = e.state == null;
-                e.intent = copyIntent(payload != null ? payload.intent : r.intent);
+                e.intent = copyIntent(launch);
                 e.replied = true;
             }
             op.entries.add(e);
@@ -537,6 +726,9 @@ final class CheckpointController {
             if (!"FRESH".equals(result.getString("status")) || intent == null) {
                 finish(op, "FAILED", "CLIENT_CAPTURE_FAILED"); return;
             }
+            if (!canRetainIntent(intent) || !canRetainIntent(r.intent)) {
+                finish(op, "FAILED", "UNSUPPORTED_CHECKPOINT_INTENT"); return;
+            }
             found.state = state != null ? new Bundle(state) : null;
             found.stateNull = found.state == null;
             found.intent = CheckpointController.copyIntent(intent);
@@ -565,6 +757,9 @@ final class CheckpointController {
         if ("CAPTURE".equals(op.kind)) {
             final Snapshot cp = new Snapshot();
             for (Entry e : op.entries) {
+                if (!canRetainIntent(e.record.intent)) {
+                    finish(op, "FAILED", "UNSUPPORTED_CHECKPOINT_INTENT"); return;
+                }
                 cp.components.add(e.record.mActivityComponent);
                 cp.launchIntents.add(CheckpointController.copyIntent(e.record.intent));
                 cp.launchModes.add(e.record.info.launchMode);
@@ -605,23 +800,43 @@ final class CheckpointController {
         synchronized (service.mGlobalLock) {
             try {
                 s = require(q, caller); op = requireOp(s, text(q, "candidate_id"));
-                if (op.snapshot == null) fail("NO_CANDIDATE");
+                if (!"CAPTURE".equals(op.kind) || op.snapshot == null) fail("NO_CANDIDATE");
                 snapshot = op.snapshot;
             } catch (RuntimeException error) {
                 return json("status", "ERROR", "error", error.getMessage()).toString();
             }
         }
         final long started = now();
-        final int bytes;
-        try { bytes = serializedSize(snapshot); }
-        catch (RuntimeException error) { return json("status", "ERROR", "error", "PAYLOAD_REJECTED").toString(); }
-        synchronized (service.mGlobalLock) {
-            if (session != s || op.snapshot != snapshot) return json("status", "ERROR", "error", "SESSION_INVALID").toString();
-            op.bytes = bytes;
-            return json("status", "INSPECTED", "candidate_id", op.id, "serialized_bytes", bytes,
-                    "inspect_started_ns", started, "inspect_completed_ns", now()).toString();
+        // Publication already requires a measured candidate. Serialize it once while it
+        // is still private. Concurrent inspections reuse the count, including after publish.
+        synchronized (op) {
+            synchronized (service.mGlobalLock) {
+                if (session != s || op.snapshot != snapshot) {
+                    return json("status", "ERROR", "error", "SESSION_INVALID").toString();
+                }
+                if (op.bytes >= 0) return inspection(op, started);
+            }
+            final int bytes;
+            try {
+                bytes = serializedSize(snapshot);
+            } catch (RuntimeException error) {
+                return json("status", "ERROR", "error", "PAYLOAD_REJECTED").toString();
+            }
+            synchronized (service.mGlobalLock) {
+                if (session != s || op.snapshot != snapshot) {
+                    return json("status", "ERROR", "error", "SESSION_INVALID").toString();
+                }
+                op.bytes = bytes;
+                return inspection(op, started);
+            }
         }
     }
+
+    private static String inspection(Op op, long started) {
+        return json("status", "INSPECTED", "candidate_id", op.id, "serialized_bytes", op.bytes,
+                "inspect_started_ns", started, "inspect_completed_ns", now()).toString();
+    }
+
     private JSONObject publish(Session s, Bundle q) {
         final String step = text(q, "step_key");
         final String candidateId = text(q, "candidate_id");

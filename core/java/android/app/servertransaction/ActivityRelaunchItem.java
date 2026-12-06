@@ -65,8 +65,10 @@ public class ActivityRelaunchItem extends ActivityTransactionItem {
     private final android.os.Bundle mOverrideState;
     private final android.content.Intent mCheckpointIntent;
     private android.os.Bundle mCheckpointContext;
+    private boolean mHasCheckpointOverride;
 
     public ActivityRelaunchItem setCheckpointContext(android.os.Bundle context) {
+        mHasCheckpointOverride = true;
         mCheckpointContext = context != null ? new android.os.Bundle(context) : null;
         return this;
     }
@@ -104,7 +106,7 @@ public class ActivityRelaunchItem extends ActivityTransactionItem {
         mActivityWindowInfo = new ActivityWindowInfo(activityWindowInfo);
         mConfigChanges = configChanges;
         mPreserveWindow = preserveWindow;
-        mOverrideState = overrideState;
+        mOverrideState = overrideState == null ? null : new android.os.Bundle(overrideState);
     }
 
     @Override
@@ -115,7 +117,7 @@ public class ActivityRelaunchItem extends ActivityTransactionItem {
         }
         mActivityClientRecord = client.prepareRelaunchActivity(getActivityToken(), mPendingResults,
                 mPendingNewIntents, mConfigChanges, mConfig, mPreserveWindow, mActivityWindowInfo,
-                mOverrideState, mCheckpointIntent, mCheckpointContext);
+                mOverrideState, mCheckpointIntent, mCheckpointContext, mHasCheckpointOverride);
     }
 
     @Override
@@ -152,6 +154,7 @@ public class ActivityRelaunchItem extends ActivityTransactionItem {
         dest.writeBundle(mOverrideState);
         dest.writeTypedObject(mCheckpointIntent, flags);
         dest.writeBundle(mCheckpointContext);
+        dest.writeBoolean(mHasCheckpointOverride);
     }
 
     /** Reads from Parcel. */
@@ -166,6 +169,7 @@ public class ActivityRelaunchItem extends ActivityTransactionItem {
         mOverrideState = in.readBundle(getClass().getClassLoader());
         mCheckpointIntent = in.readTypedObject(android.content.Intent.CREATOR);
         mCheckpointContext = in.readBundle(getClass().getClassLoader());
+        mHasCheckpointOverride = in.readBoolean();
     }
 
     public static final @NonNull Creator<ActivityRelaunchItem> CREATOR =
@@ -194,6 +198,7 @@ public class ActivityRelaunchItem extends ActivityTransactionItem {
                 && Objects.equals(mActivityWindowInfo, other.mActivityWindowInfo)
                 && mConfigChanges == other.mConfigChanges
                 && mPreserveWindow == other.mPreserveWindow
+                && mHasCheckpointOverride == other.mHasCheckpointOverride
                 && java.util.Objects.equals(checkpointContextKey(), other.checkpointContextKey());
     }
 
@@ -207,6 +212,7 @@ public class ActivityRelaunchItem extends ActivityTransactionItem {
         result = 31 * result + Objects.hashCode(mActivityWindowInfo);
         result = 31 * result + mConfigChanges;
         result = 31 * result + (mPreserveWindow ? 1 : 0);
+        result = 31 * result + Boolean.hashCode(mHasCheckpointOverride);
         result = 31 * result + java.util.Objects.hashCode(checkpointContextKey());
         return result;
     }

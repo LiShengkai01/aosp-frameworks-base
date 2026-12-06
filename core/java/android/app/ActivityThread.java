@@ -663,6 +663,7 @@ public final class ActivityThread extends ClientTransactionHandler
         // Its window must be initialized even when no resume callback is requested.
         boolean checkpointWindowPending;
         public long checkpointInstanceId;
+        public boolean hasCheckpointOverride;
         public Bundle checkpointOverrideState;
         public Intent checkpointOverrideIntent;
         public final boolean isForward;
@@ -6473,19 +6474,7 @@ public final class ActivityThread extends ClientTransactionHandler
             @NonNull MergedConfiguration config, boolean preserveWindow,
             @NonNull ActivityWindowInfo activityWindowInfo) {
         return prepareRelaunchActivity(token, pendingResults, pendingNewIntents, configChanges,
-                config, preserveWindow, activityWindowInfo, null, null);
-    }
-
-    @Override
-    public ActivityClientRecord prepareRelaunchActivity(@NonNull IBinder token,
-            @Nullable List<ResultInfo> pendingResults,
-            @Nullable List<ReferrerIntent> pendingNewIntents, int configChanges,
-            @NonNull MergedConfiguration config, boolean preserveWindow,
-            @NonNull ActivityWindowInfo activityWindowInfo,
-            @Nullable Bundle checkpointState, @Nullable Intent checkpointIntent) {
-        return prepareRelaunchActivity(token, pendingResults, pendingNewIntents, configChanges,
-                config, preserveWindow, activityWindowInfo, checkpointState, checkpointIntent,
-                null);
+                config, preserveWindow, activityWindowInfo, null, null, null, false);
     }
 
     @Override
@@ -6495,7 +6484,7 @@ public final class ActivityThread extends ClientTransactionHandler
             @NonNull MergedConfiguration config, boolean preserveWindow,
             @NonNull ActivityWindowInfo activityWindowInfo,
             @Nullable Bundle checkpointState, @Nullable Intent checkpointIntent,
-            @Nullable Bundle checkpointContext) {
+            @Nullable Bundle checkpointContext, boolean hasCheckpointOverride) {
         ActivityClientRecord target = null;
         boolean scheduleRelaunch = false;
 
@@ -6545,7 +6534,8 @@ public final class ActivityThread extends ClientTransactionHandler
             }
             // The returned value only controls scheduling. A merged request still
             // owns the pending record and must receive the historical payload.
-            if (checkpointState != null || checkpointIntent != null) {
+            if (hasCheckpointOverride) {
+                target.hasCheckpointOverride = true;
                 target.checkpointOverrideState = checkpointState != null
                         ? new Bundle(checkpointState) : null;
                 target.checkpointOverrideIntent = checkpointIntent != null
@@ -6643,6 +6633,8 @@ public final class ActivityThread extends ClientTransactionHandler
 
         // The transaction carries the checkpoint on the temporary relaunch record.
         // Move it to the live record consumed by handleRelaunchActivityInner.
+        final boolean restoringCheckpoint = tmp.hasCheckpointOverride;
+        tmp.hasCheckpointOverride = false;
         final Bundle checkpointState = tmp.checkpointOverrideState;
         tmp.checkpointOverrideState = null;
         r.checkpointOverrideState = checkpointState;
@@ -6656,7 +6648,7 @@ public final class ActivityThread extends ClientTransactionHandler
 
         handleRelaunchActivityInner(r, tmp.pendingResults, tmp.pendingIntents,
                 pendingActions, tmp.startsNotResumed, tmp.overrideConfig, tmp.mActivityWindowInfo,
-                "handleRelaunchActivity");
+                restoringCheckpoint, "handleRelaunchActivity");
     }
 
     void scheduleRelaunchActivity(IBinder token) {
@@ -6728,7 +6720,7 @@ public final class ActivityThread extends ClientTransactionHandler
             @Nullable List<ReferrerIntent> pendingIntents,
             @NonNull PendingTransactionActions pendingActions, boolean startsNotResumed,
             @NonNull Configuration overrideConfig, @NonNull ActivityWindowInfo activityWindowInfo,
-            @NonNull String reason) {
+            boolean restoringCheckpoint, @NonNull String reason) {
         // Preserve last used intent, it may be set from Activity#setIntent().
         final Intent checkpointIntent = r.checkpointOverrideIntent;
         r.checkpointOverrideIntent = null;
@@ -6752,8 +6744,6 @@ public final class ActivityThread extends ClientTransactionHandler
 
         // Pause/stop may save the current UI. Apply the historical checkpoint
         // afterwards, including when the activity was already stopped.
-        final boolean restoringCheckpoint = checkpointIntent != null
-                || r.checkpointOverrideState != null;
         if (restoringCheckpoint) {
             r.state = r.checkpointOverrideState;
             if (r.state != null) r.state.setClassLoader(r.activity.getClassLoader());
@@ -9277,6 +9267,65 @@ public final class ActivityThread extends ClientTransactionHandler
 
     private long mCheckpointInstanceCounter;
 
+    private static final class CheckpointEditorFocus {
+        private final View decor;
+        private final android.widget.TextView editor;
+        private final IBinder window;
+        private final String value;
+        private final int start;
+        private final int end;
+
+        private CheckpointEditorFocus(View decor, android.widget.TextView editor, CharSequence value) {
+            this.decor = decor;
+            this.editor = editor;
+            window = decor.getWindowToken();
+            this.value = android.text.TextUtils.substring(value, 0, value.length());
+            start = editor.getSelectionStart();
+            end = editor.getSelectionEnd();
+        }
+
+        private static boolean canRetain(android.widget.TextView editor, View decor) {
+            if (decor == null || editor.getRootView() != decor || !decor.hasWindowFocus()
+                    || !editor.isAttachedToWindow() || !editor.isEnabled() || !editor.isShown()
+                    || !editor.isFocusable() || editor.getKeyListener() == null) return false;
+            int input = editor.getInputType();
+            int kind = input & android.text.InputType.TYPE_MASK_CLASS;
+            int variation = input & android.text.InputType.TYPE_MASK_VARIATION;
+            if (editor.getTransformationMethod() instanceof android.text.method.PasswordTransformationMethod
+                    || kind == android.text.InputType.TYPE_CLASS_TEXT
+                    && (variation == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        || variation == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        || variation == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
+                    || kind == android.text.InputType.TYPE_CLASS_NUMBER
+                    && variation == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD) return false;
+            for (View v = editor; v != null; ) {
+                if (v.isCredential() || v.isContentSensitive()) return false;
+                if (v == decor) return true;
+                v = v.getParent() instanceof View parent ? parent : null;
+            }
+            return false;
+        }
+
+        static CheckpointEditorFocus capture(Activity activity) {
+            Window appWindow = activity.getWindow();
+            View decor = appWindow == null ? null : appWindow.peekDecorView();
+            if (decor == null || !(decor.findFocus() instanceof android.widget.TextView editor)
+                    || !canRetain(editor, decor)) return null;
+            CharSequence value = editor.getEditableText();
+            if (value == null || value.length() > 256) return null;
+            return new CheckpointEditorFocus(decor, editor, value);
+        }
+
+        void restoreIfCleared(Activity activity) {
+            Window appWindow = activity.getWindow();
+            if (appWindow == null || appWindow.peekDecorView() != decor || decor.findFocus() != null
+                    || window == null || decor.getWindowToken() != window || !canRetain(editor, decor)
+                    || editor.getSelectionStart() != start || editor.getSelectionEnd() != end
+                    || !android.text.TextUtils.equals(value, editor.getEditableText())) return;
+            editor.requestFocus();
+        }
+    }
+
     private void handleCheckpointCapture(IBinder token, Bundle context) {
         final ActivityClientRecord r = mActivities.get(token);
         final Bundle result = new Bundle(context);
@@ -9289,6 +9338,14 @@ public final class ActivityThread extends ClientTransactionHandler
         }
         result.putLong("client_instance_id", r.checkpointInstanceId);
         final boolean resume = r.getLifecycleState() == ON_RESUME;
+        CheckpointEditorFocus focus = null;
+        if (resume) {
+            try {
+                focus = CheckpointEditorFocus.capture(r.activity);
+            } catch (RuntimeException unavailable) {
+                // Optional focus metadata must not interfere with the application's lifecycle.
+            }
+        }
         Bundle state = null;
         Intent runtimeIntent = null;
         try {
@@ -9304,6 +9361,13 @@ public final class ActivityThread extends ClientTransactionHandler
             } finally {
                 if (resume && !r.activity.mFinished) {
                     performResumeActivity(r, false, "checkpoint-capture-v2");
+                    if (focus != null && r.getLifecycleState() == ON_RESUME) {
+                        try {
+                            focus.restoreIfCleared(r.activity);
+                        } catch (RuntimeException unavailable) {
+                            // A disappearing editor cannot invalidate an otherwise completed save.
+                        }
+                    }
                 }
             }
         } catch (RuntimeException error) {

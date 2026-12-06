@@ -2156,6 +2156,16 @@ public class ActivityManagerService extends IActivityManager.Stub
 
                 if (!DumpUtils.checkDumpAndUsageStatsPermission(mActivityManagerService.mContext,
                         "gfxinfo", pw)) return;
+                if (args != null && java.util.Arrays.asList(args).contains("checkpoint-views")) {
+                    final int uid = Binder.getCallingUid();
+                    if (!android.os.Build.IS_DEBUGGABLE
+                            || (uid != android.os.Process.ROOT_UID && uid != android.os.Process.SHELL_UID)
+                            || args.length != 3 || !"checkpoint-views".equals(args[1])
+                            || !args[0].matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) {
+                        pw.println("Checkpoint View query requires a specific package and debug shell");
+                        return;
+                    }
+                }
                 mActivityManagerService.dumpGraphicsHardwareUsage(fd, pw, args);
             } finally {
                 mActivityManagerService.mOomAdjuster.mCachedAppOptimizer.enableFreezer(true);

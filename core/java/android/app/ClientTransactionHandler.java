@@ -237,24 +237,7 @@ public abstract class ClientTransactionHandler {
             @NonNull MergedConfiguration config, boolean preserveWindow,
             @NonNull ActivityWindowInfo activityWindowInfo);
 
-    /** Checkpoint payload must be merged even when an existing relaunch is reused. */
-    public ActivityClientRecord prepareRelaunchActivity(@NonNull IBinder token,
-            @Nullable List<ResultInfo> pendingResults,
-            @Nullable List<ReferrerIntent> pendingNewIntents, int configChanges,
-            @NonNull MergedConfiguration config, boolean preserveWindow,
-            @NonNull ActivityWindowInfo activityWindowInfo,
-            @Nullable android.os.Bundle checkpointState,
-            @Nullable android.content.Intent checkpointIntent) {
-        final ActivityClientRecord r = prepareRelaunchActivity(token, pendingResults,
-                pendingNewIntents, configChanges, config, preserveWindow, activityWindowInfo);
-        if (r != null && (checkpointState != null || checkpointIntent != null)) {
-            r.checkpointOverrideState = checkpointState;
-            r.checkpointOverrideIntent = checkpointIntent;
-        }
-        return r;
-    }
-
-    /** @hide Correlated restore context follows the actual merged relaunch. */
+    /** @hide The transaction explicitly marks historical relaunches, including null payloads. */
     public ActivityClientRecord prepareRelaunchActivity(@NonNull IBinder token,
             @Nullable List<ResultInfo> pendingResults,
             @Nullable List<ReferrerIntent> pendingNewIntents, int configChanges,
@@ -262,12 +245,14 @@ public abstract class ClientTransactionHandler {
             @NonNull ActivityWindowInfo activityWindowInfo,
             @Nullable android.os.Bundle checkpointState,
             @Nullable android.content.Intent checkpointIntent,
-            @Nullable android.os.Bundle checkpointContext) {
+            @Nullable android.os.Bundle checkpointContext, boolean hasCheckpointOverride) {
         final ActivityClientRecord r = prepareRelaunchActivity(token, pendingResults,
-                pendingNewIntents, configChanges, config, preserveWindow, activityWindowInfo,
-                checkpointState, checkpointIntent);
-        if (r != null && checkpointContext != null) {
-            r.checkpointRestoreContext = new android.os.Bundle(checkpointContext);
+                pendingNewIntents, configChanges, config, preserveWindow, activityWindowInfo);
+        if (r != null && hasCheckpointOverride) {
+            r.hasCheckpointOverride = true;
+            r.checkpointOverrideState = checkpointState == null ? null : new android.os.Bundle(checkpointState);
+            r.checkpointOverrideIntent = checkpointIntent == null ? null : new android.content.Intent(checkpointIntent);
+            r.checkpointRestoreContext = checkpointContext == null ? null : new android.os.Bundle(checkpointContext);
         }
         return r;
     }

@@ -1906,14 +1906,24 @@ class ActivityClientController extends IActivityClientController.Stub {
     public void checkpointOperationResult(IBinder token, Bundle result, Bundle state, Intent intent) {
         final int callingUid = Binder.getCallingUid();
         final int callingPid = Binder.getCallingPid();
-        final long identity = Binder.clearCallingIdentity();
-        try {
-            synchronized (mGlobalLock) {
+        synchronized (mGlobalLock) {
+            final ActivityRecord record = ActivityRecord.isInAnyTask(token);
+            if (record == null || record.app == null || record.getUid() != callingUid
+                    || record.app.getPid() != callingPid) {
+                return;
+            }
+            if ((result != null && result.hasFileDescriptors())
+                    || (state != null && state.hasFileDescriptors())
+                    || (intent != null && intent.hasFileDescriptors())) {
+                throw new IllegalArgumentException("Checkpoint callback cannot contain file descriptors");
+            }
+            final long identity = Binder.clearCallingIdentity();
+            try {
                 mService.checkpointController().onResult(token, result, state, intent,
                         callingUid, callingPid);
+            } finally {
+                Binder.restoreCallingIdentity(identity);
             }
-        } finally {
-            Binder.restoreCallingIdentity(identity);
         }
     }
 

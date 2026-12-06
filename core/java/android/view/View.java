@@ -8019,6 +8019,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
         getListenerInfo().mOnClickListener = l;
     }
 
+    final boolean hasCheckpointTouchListener() {
+        return mListenerInfo != null && mListenerInfo.mOnTouchListener != null;
+    }
+
     /**
      * Return whether this view has an attached OnClickListener.  Returns
      * true if there is a listener, false if there is none.
